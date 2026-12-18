@@ -1,4 +1,5 @@
 use crate::{
+    commands,
     config::Config,
     icons,
     inject::{self, STOP},
@@ -24,18 +25,25 @@ const SCRIPT: &str = "logimap-focus";
 const BUS: &str = "org.logimap.Focus1";
 const RETRY: Duration = Duration::from_secs(2);
 pub fn install(bus: &Connection) -> Result<()> {
+    const SOURCE: &str = include_str!("../kwin_script/logimap-focus.js");
     let scripting = Proxy::new(bus, KWIN, "/Scripting", "org.kde.kwin.Scripting")?;
-    if scripting.call::<_, _, bool>("isScriptLoaded", &(SCRIPT,))? {
-        return Ok(());
-    }
     let folder = crate::config::path()?
         .parent()
         .ok_or_else(|| anyhow::anyhow!("config directory"))?
         .to_owned();
-    fs::create_dir_all(&folder)?;
     let path = folder.join("logimap-focus.js");
+    if scripting.call::<_, _, bool>("isScriptLoaded", &(SCRIPT,))? {
+        // Replace a script loaded by an older logimap, which KWin otherwise
+        // keeps running until the session ends.
+        if fs::read_to_string(&path).is_ok_and(|s| s == SOURCE) {
+            return Ok(());
+        }
+        scripting.call::<_, _, bool>("unloadScript", &(SCRIPT,))?;
+        diagnostic!("Replacing the KWin script");
+    }
+    fs::create_dir_all(&folder)?;
     let tmp = tempfile::NamedTempFile::new_in(folder)?;
-    fs::write(tmp.path(), include_str!("../kwin_script/logimap-focus.js"))?;
+    fs::write(tmp.path(), SOURCE)?;
     tmp.persist(&path)?;
     let id: i32 = scripting.call("loadScript", &(path.to_string_lossy().as_ref(), SCRIPT))?;
     ensure!(id >= 0, "KWin refused script");
@@ -47,6 +55,13 @@ pub fn install(bus: &Connection) -> Result<()> {
     )?
     .call::<_, _, ()>("run", &())?;
     Ok(())
+}
+/// What a key press does.
+#[derive(Debug, PartialEq)]
+enum Action {
+    Keys(Vec<inject::Step>),
+    /// A `run:` command and the focused window's caption.
+    Run(String, Option<String>),
 }
 enum Message {
     Focus(String, String),
@@ -196,7 +211,7 @@ impl State {
     fn paint_job(&mut self) -> Option<Job> {
         std::mem::take(&mut self.dirty).then(|| (self.cfg.clone(), self.name.clone(), self.page()))
     }
-    fn handle(&mut self, msg: Message) -> Option<Vec<inject::Step>> {
+    fn handle(&mut self, msg: Message) -> Option<Action> {
         let profile = &self.cfg.profiles[&self.name];
         match msg {
             Message::Focus(c, t) => {
@@ -209,7 +224,11 @@ impl State {
             }
             Message::Press(Button::Grid(i)) => {
                 let b = profile.page(self.page()).get(&format!("GRID_{i}"))?;
-                return inject::parse(&b.shortcut).ok();
+                if let Some(cmd) = commands::command(&b.shortcut) {
+                    let caption = self.focus.as_ref().map(|(_, t)| t.clone());
+                    return Some(Action::Run(cmd.to_owned(), caption));
+                }
+                return inject::parse(&b.shortcut).ok().map(Action::Keys);
             }
             Message::Press(key @ (Button::Previous | Button::Next)) => {
                 let n = profile.count();
@@ -298,11 +317,20 @@ pub fn run(config: Config, path: PathBuf) -> Result<()> {
             }
             let _ = wake.try_send(());
         }
-        if let Ok(msg) = rx.recv_timeout(Duration::from_millis(200))
-            && let Some(steps) = state.handle(msg)
-            && send.try_send(steps).is_err()
-        {
-            diagnostic!("Macro queue full");
+        if let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            match state.handle(msg) {
+                Some(Action::Keys(steps)) => {
+                    if send.try_send(steps).is_err() {
+                        diagnostic!("Macro queue full");
+                    }
+                }
+                Some(Action::Run(cmd, caption)) => {
+                    if let Err(e) = commands::run(&cmd, caption.as_deref()) {
+                        diagnostic!("Command failed to start: {e}");
+                    }
+                }
+                None => {}
+            }
         }
     }
     drop(send);
@@ -325,14 +353,29 @@ mod tests {
         assert_eq!(state.paint_job().map(|j| j.2), Some(0));
         assert_eq!(
             state.handle(Message::Press(Button::Grid(0))),
-            Some(inject::parse("a")?)
+            Some(Action::Keys(inject::parse("a")?))
         );
         assert_eq!(state.handle(Message::Press(Button::Previous)), None);
         assert_eq!(
             state.handle(Message::Press(Button::Grid(0))),
-            Some(inject::parse("b")?)
+            Some(Action::Keys(inject::parse("b")?))
         );
         assert_eq!(state.page(), 2);
+        let mut cfg2 = cfg.clone();
+        cfg2.profiles["default"].extra_pages[1]
+            .entry("GRID_1".into())
+            .or_default()
+            .shortcut = "run: kate {dir}".into();
+        state.reload(cfg2);
+        state.handle(Message::Focus("app".into(), "/tmp — Dolphin".into()));
+        assert_eq!(
+            state.handle(Message::Press(Button::Grid(1))),
+            Some(Action::Run(
+                "kate {dir}".into(),
+                Some("/tmp — Dolphin".into())
+            ))
+        );
+        state.reload(cfg.clone());
         state.handle(Message::Focus("ZED".into(), String::new()));
         assert_eq!(
             state.paint_job().map(|(_, n, i)| (n, i)),

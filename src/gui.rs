@@ -1,4 +1,5 @@
 use crate::{
+    commands,
     config::{Binding, Config, Profile},
     inject, render,
 };
@@ -322,7 +323,7 @@ impl Editor {
         ensure!(b.title.len() <= 1024, "Title too long");
         ensure!(b.icon.len() <= 4096, "Icon too long");
         if !b.shortcut.is_empty() {
-            inject::parse(&b.shortcut)?;
+            commands::validate(&b.shortcut)?;
         }
         let bg = parse_color(&value(4))?;
         let fg = parse_color(&value(5))?;
@@ -715,7 +716,9 @@ impl Render for Editor {
                 1,
                 "Shortcut",
                 "Type a shortcut or use Record. Use + for keys or buttons pressed together and commas \
-                 for steps in order. Use @500 to hold an input for 500 ms or wait:300 to pause for 300 ms.",
+                 for steps in order. Use @500 to hold an input for 500 ms or wait:300 to pause for 300 ms. \
+                 Media keys: playpause, next, prev, mute, volumeup, volumedown. Start with run: to run \
+                 a shell command instead; {dir} is the focused window's folder.",
             ));
         if self.recording {
             details = details.child(

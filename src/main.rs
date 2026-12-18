@@ -4,6 +4,7 @@ macro_rules! diagnostic {
     ($($arg:tt)*) => {{let _=crate::logging::write(format_args!($($arg)*));}};
 }
 mod codes;
+mod commands;
 mod config;
 mod daemon;
 #[cfg(feature = "gui")]

@@ -142,7 +142,7 @@ impl Config {
                     );
                     ensure!(b.title.len() <= 1024, "title too long");
                     if !b.shortcut.is_empty() {
-                        crate::inject::parse(&b.shortcut)
+                        crate::commands::validate(&b.shortcut)
                             .with_context(|| format!("invalid shortcut in {name} {k}"))?;
                     }
                 }

@@ -240,6 +240,18 @@ pub fn fallback(steps: &[Step]) -> Result<()> {
             109 => "Page_Down".into(),
             26 => "bracketleft".into(),
             27 => "bracketright".into(),
+            164 => "XF86AudioPlay".into(),
+            163 => "XF86AudioNext".into(),
+            165 => "XF86AudioPrev".into(),
+            166 => "XF86AudioStop".into(),
+            113 => "XF86AudioMute".into(),
+            114 => "XF86AudioLowerVolume".into(),
+            115 => "XF86AudioRaiseVolume".into(),
+            248 => "XF86AudioMicMute".into(),
+            99 => "Print".into(),
+            224 => "XF86MonBrightnessDown".into(),
+            225 => "XF86MonBrightnessUp".into(),
+            140 => "XF86Calculator".into(),
             _ => KEYS
                 .iter()
                 .find(|(_, c)| c == code)

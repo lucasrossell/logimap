@@ -30,6 +30,9 @@ The Rust hardware library implements the protocol from
   `mouse_right@500,wait:300,mouse_left`.
 - **[Pagination](#multiple-pages):** create multiple pages of nine bindings
   per profile and browse them with the keypad's left/right buttons.
+- **[Run commands](#run-commands) and [media keys](#media-keys):** launch
+  a shell command in the focused window's folder, or control playback and
+  volume.
 - **[Key icons](#key-icons):** show an image (PNG, JPEG, SVG, ...) or any
   installed theme icon such as `firefox` or `media-playback-start` on a key,
   with or without a title underneath.
@@ -171,6 +174,24 @@ chord immediately. Unspecified timing retains the defaults described above.
 The `@` key still works as a literal symbol (`ctrl+@`); use `@@500` to hold
 that symbol for 500 ms. Timing requires the built-in **uinput** injector;
 the other backends reject timed macros before sending any inputs.
+
+### Media keys
+
+Use `playpause`, `next`, `prev`, `stopcd`, `mute`, `volumeup`, `volumedown`,
+`micmute`, `print`, `brightnessup`, `brightnessdown`, or `calc` like any
+other key name. Plasma handles them globally, whichever window is focused.
+
+### Run commands
+
+Start a shortcut with `run:` to run a shell command instead of pressing
+keys, for example `run: konsole` or `run: code {dir}`. The command runs
+with `bash -lc` in its own `systemd-run --user` unit, so it keeps running
+if the daemon restarts. `{dir}` becomes the focused window's folder,
+shell-quoted; the folder is also the working directory and `$LOGIMAP_DIR`.
+It comes from the window caption, so in Dolphin turn on **Configure
+Dolphin → General → Show full path inside title bar**; other windows use
+your home folder. Inside a distrobox or toolbox, commands run on the host
+through `distrobox-host-exec`.
 
 ### Multiple pages
 
