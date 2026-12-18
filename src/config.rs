@@ -20,6 +20,9 @@ pub fn path() -> Result<PathBuf> {
 pub struct Binding {
     pub title: String,
     pub shortcut: String,
+    /// An image path or a freedesktop icon name; see `icons`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 pub type Page = BTreeMap<String, Binding>;
 #[derive(Clone, Debug, Serialize, Deserialize)]

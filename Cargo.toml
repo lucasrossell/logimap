@@ -24,7 +24,9 @@ evdev="0.13"
 zbus="5"
 tempfile="3"
 fontdue="0.9"
-image={version="0.25",default-features=false,features=["jpeg"]}
+image={version="0.25",default-features=false,features=["jpeg","png","gif","webp"]}
+# SVG key icons; no text or embedded bitmaps, which icons don't need.
+resvg={version="0.45",default-features=false}
 clap={version="4",features=["derive"]}
 [profile.dev]
 debug=0

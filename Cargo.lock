@@ -3395,6 +3395,7 @@ dependencies = [
  "libc",
  "logilinux",
  "regex",
+ "resvg",
  "serde",
  "serde_json",
  "signal-hook",

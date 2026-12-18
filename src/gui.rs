@@ -278,6 +278,7 @@ impl Editor {
             p.rule.title_regex.clone().unwrap_or_default(),
             color(p.bg_color),
             color(p.fg_color),
+            binding.icon,
         ]
         .into_iter()
         .map(|v| cx.new(|cx| InputState::new(w, cx).default_value(v)))
@@ -316,8 +317,10 @@ impl Editor {
         let b = Binding {
             title: value(0),
             shortcut: value(1),
+            icon: value(6).trim().to_owned(),
         };
         ensure!(b.title.len() <= 1024, "Title too long");
+        ensure!(b.icon.len() <= 4096, "Icon too long");
         if !b.shortcut.is_empty() {
             inject::parse(&b.shortcut)?;
         }
@@ -746,6 +749,13 @@ impl Render for Editor {
                     .child(self.button("Clear", cx)),
             )
             .child(field(
+                6,
+                "Icon",
+                "Optional image shown on the key, with the title as a label under it. Use a file \
+                 path (PNG, JPEG, WebP, GIF or SVG; ~ is your home folder) or an icon name from \
+                 your icon theme, for example firefox or media-playback-start.",
+            ))
+            .child(field(
                 2,
                 "Window class",
                 "Match the active window’s application class, for example org.mozilla.firefox. \
@@ -933,6 +943,7 @@ mod tests {
                 Binding {
                     title: i.to_string(),
                     shortcut: format!("f{}", i + 1),
+                    ..Default::default()
                 },
             );
         }
@@ -950,10 +961,12 @@ mod tests {
         let first = Binding {
             title: "First".into(),
             shortcut: "f1".into(),
+            ..Default::default()
         };
         let second = Binding {
             title: "Second".into(),
             shortcut: "f2".into(),
+            ..Default::default()
         };
         p.edit(0).insert("GRID_0".into(), first.clone());
         p.edit(1).insert("GRID_0".into(), second.clone());

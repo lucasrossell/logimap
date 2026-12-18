@@ -30,6 +30,9 @@ The Rust hardware library implements the protocol from
   `mouse_right@500,wait:300,mouse_left`.
 - **[Pagination](#multiple-pages):** create multiple pages of nine bindings
   per profile and browse them with the keypad's left/right buttons.
+- **[Key icons](#key-icons):** show an image (PNG, JPEG, SVG, ...) or any
+  installed theme icon such as `firefox` or `media-playback-start` on a key,
+  with or without a title underneath.
 - **[Key rearrangement](#rearranging-keys):** drag bindings around the editor
   grid to move or swap their titles and shortcuts together.
 - **Live editing:** save to hot-reload the daemon, preview a page's labels
@@ -190,6 +193,32 @@ application switches and config reloads; restarting resets selections to
 page 1. Selecting a profile in the editor starts at page 1. **Duplicate**
 copies all of a profile's pages, bindings, colors, and matching rules.
 
+### Key icons
+
+1. Select a key and fill in **Icon** with either:
+    - **an image file path**: PNG, JPEG, SVG, WebP, and GIF work. `~` is
+      expanded, and relative paths are relative to your home directory.
+    - **an icon name** from your installed icon themes, e.g. `firefox`,
+      `org.kde.dolphin`, `utilities-terminal`, `media-playback-start`,
+      `audio-volume-muted`. Short names find reverse-DNS app icons too, so
+      `spotify` finds Flatpak's `com.spotify.Client`. Browse names with
+      KDE's **Icon Explorer** (`cuttlefish`, in the `plasma-sdk` package), or
+      look in `/usr/share/icons/breeze/`.
+2. With a **Title**, the icon is drawn with the title as a small label
+   underneath (up to two lines); leave the title empty for a large icon on
+   its own.
+3. The editor grid previews the result immediately. **Save** to apply it to
+   the daemon.
+
+Icon names are looked up in Breeze, hicolor (including Flatpak app icons),
+Adwaita, and Oxygen. Monochrome Breeze icons use the variant that contrasts
+with the profile's `bg_color` (Breeze Dark on dark keys). Inside a
+distrobox or toolbox, the host's themes are searched as well. If an icon
+can't be found or decoded, the key falls back to its text title and the log
+shows `Icon not found` or `Cannot load icon`. Saving the config rescans icon
+themes, so icons from newly installed apps work without restarting the
+daemon. SVGs are rendered by logimap itself; no extra tools are needed.
+
 ### Rearranging keys
 
 1. Open the profile and page you want to rearrange.
@@ -213,7 +242,7 @@ copies all of a profile's pages, bindings, colors, and matching rules.
       "bg_color": [30, 30, 30],
       "fg_color": [255, 255, 255],
       "keys": {
-        "GRID_0": {"title": "New Tab",    "shortcut": "ctrl+t"},
+        "GRID_0": {"title": "New Tab",    "shortcut": "ctrl+t", "icon": "tab-new"},
         "GRID_1": {"title": "Close Tab",  "shortcut": "ctrl+w"},
         "GRID_2": {"title": "Reopen Tab", "shortcut": "ctrl+shift+t"},
         "GRID_3": {"title": "Split V",    "shortcut": "ctrl+b,\""},
@@ -250,6 +279,8 @@ page 3, and so on, each with the same `GRID_0`–`GRID_8` binding format.
 Existing version 1 configs remain valid without changes. Empty pages are
 preserved, and each page shares its profile's colors and matching rules.
 Mouse macros and timing are stored in the existing `shortcut` string.
+The optional `icon` is an image path or a theme icon name (see
+[Key icons](#key-icons)); bindings without one are saved without the field.
 Rearranging keys changes their `GRID_0`–`GRID_8` assignments within that page.
 
 ## Development
