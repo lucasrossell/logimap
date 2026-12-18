@@ -2,20 +2,35 @@ use crate::{config::Profile, icons};
 use anyhow::{Context, Result};
 use fontdue::Font;
 use image::{Rgb, RgbImage, RgbaImage};
-use std::sync::OnceLock;
+use std::{path::PathBuf, sync::OnceLock};
 static FONT: OnceLock<Font> = OnceLock::new();
 fn font() -> Result<&'static Font> {
     if let Some(f) = FONT.get() {
         return Ok(f);
     }
-    for dir in ["dejavu-sans-fonts", "dejavu", "truetype/dejavu"] {
-        if let Ok(bytes) = std::fs::read(format!("/usr/share/fonts/{dir}/DejaVuSans-Bold.ttf"))
+    let known = ["dejavu-sans-fonts", "dejavu", "truetype/dejavu"]
+        .map(|dir| PathBuf::from(format!("/usr/share/fonts/{dir}/DejaVuSans-Bold.ttf")));
+    // Fontconfig finds a user-installed copy, e.g. under ~/.local/share/fonts
+    // on an immutable system, or else the closest bold sans.
+    for path in known.into_iter().chain(fc_match("DejaVu Sans:style=Bold")) {
+        if let Ok(bytes) = std::fs::read(path)
             && let Ok(f) = Font::from_bytes(bytes, Default::default())
         {
             return Ok(FONT.get_or_init(|| f));
         }
     }
     anyhow::bail!("install DejaVu Sans Bold")
+}
+fn fc_match(pattern: &str) -> Option<PathBuf> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    path.is_file().then_some(path)
 }
 fn width(f: &Font, s: &str, size: f32) -> f32 {
     s.chars().map(|c| f.metrics(c, size).advance_width).sum()
