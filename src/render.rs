@@ -1,8 +1,74 @@
 use crate::{config::Profile, icons};
 use anyhow::{Context, Result};
-use fontdue::Font;
 use image::{Rgb, RgbImage, RgbaImage};
-use std::{path::PathBuf, sync::OnceLock};
+use std::{cell::RefCell, path::PathBuf, sync::OnceLock};
+use swash::{
+    FontRef,
+    scale::{Render, ScaleContext, Source},
+    zeno::Format,
+};
+/// The key font. Glyphs are read from the font file when drawn, so this costs
+/// about the file's size; rasterizers that pre-build every outline take ~19 MB
+/// for DejaVu Sans Bold's 6,000 glyphs.
+struct Font {
+    data: Vec<u8>,
+}
+struct Metrics {
+    xmin: i32,
+    ymin: i32,
+    width: usize,
+    height: usize,
+    advance_width: f32,
+}
+thread_local! {
+    static SCALER: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
+}
+impl Font {
+    fn new(data: Vec<u8>) -> Option<Self> {
+        FontRef::from_index(&data, 0)?;
+        Some(Self { data })
+    }
+    fn face(&self) -> Option<FontRef<'_>> {
+        FontRef::from_index(&self.data, 0)
+    }
+    fn advance(&self, c: char, size: f32) -> f32 {
+        self.face().map_or(0., |f| {
+            f.glyph_metrics(&[])
+                .scale(size)
+                .advance_width(f.charmap().map(c))
+        })
+    }
+    fn metrics(&self, c: char, size: f32) -> Metrics {
+        Metrics {
+            xmin: 0,
+            ymin: 0,
+            width: 0,
+            height: 0,
+            advance_width: self.advance(c, size),
+        }
+    }
+    /// An 8-bit coverage mask of `c`, as rows of `width` bytes.
+    fn rasterize(&self, c: char, size: f32) -> (Metrics, Vec<u8>) {
+        let mut m = self.metrics(c, size);
+        let Some(face) = self.face() else {
+            return (m, vec![]);
+        };
+        let image = SCALER.with_borrow_mut(|ctx| {
+            let mut scaler = ctx.builder(face).size(size).hint(false).build();
+            Render::new(&[Source::Outline])
+                .format(Format::Alpha)
+                .render(&mut scaler, face.charmap().map(c))
+        });
+        let Some(image) = image.filter(|i| i.placement.width > 0) else {
+            return (m, vec![]);
+        };
+        let p = image.placement;
+        (m.xmin, m.width, m.height) = (p.left, p.width as usize, p.height as usize);
+        // `top` is the bitmap's top edge above the baseline.
+        m.ymin = p.top - p.height as i32;
+        (m, image.data)
+    }
+}
 static FONT: OnceLock<Font> = OnceLock::new();
 fn font() -> Result<&'static Font> {
     if let Some(f) = FONT.get() {
@@ -14,7 +80,7 @@ fn font() -> Result<&'static Font> {
     // on an immutable system, or else the closest bold sans.
     for path in known.into_iter().chain(fc_match("DejaVu Sans:style=Bold")) {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(f) = Font::from_bytes(bytes, Default::default())
+            && let Some(f) = Font::new(bytes)
         {
             return Ok(FONT.get_or_init(|| f));
         }

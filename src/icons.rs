@@ -36,11 +36,11 @@ const EXTS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp", "gif"];
 /// Theme trees are shallow; this only guards against symlink loops.
 const MAX_DEPTH: usize = 8;
 
-type Index = HashMap<String, Vec<PathBuf>>;
-
 #[derive(Default)]
 struct Caches {
-    indexes: HashMap<PathBuf, Arc<Index>>,
+    /// Each theme's folders. Icons are found by checking `folder/name.ext`
+    /// in them, so no per-icon index is kept (Breeze alone has ~20,000).
+    dirs: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
     names: HashMap<(String, bool), Option<PathBuf>>,
     images: HashMap<(PathBuf, Option<SystemTime>, u32), Option<Arc<RgbaImage>>>,
     warned: HashSet<String>,
@@ -52,7 +52,7 @@ fn caches() -> MutexGuard<'static, Caches> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Forget theme indexes and lookups, e.g. after an app or icon theme was
+/// Forget theme folders and lookups, e.g. after an app or icon theme was
 /// installed. The daemon calls this on every config reload.
 pub fn clear_caches() {
     *caches() = Caches::default();
@@ -87,40 +87,33 @@ fn base_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-fn walk(dir: &Path, depth: usize, index: &mut Index) {
+fn walk(dir: &Path, depth: usize, dirs: &mut Vec<PathBuf>) {
+    dirs.push(dir.to_owned());
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        // fs::metadata follows symlinks, as icon themes rely on them.
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            // Breeze's "16@2x"-style dirs are symlinks to the base size;
-            // skipping them makes indexing much faster without losing names.
-            let scaled = entry.file_name().to_string_lossy().contains('@');
-            if !scaled && depth < MAX_DEPTH {
-                walk(&path, depth + 1, index);
-            }
-        } else if has_image_ext(&path)
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        // Breeze's "16@2x"-style dirs are symlinks to the base size, so
+        // skipping them loses no names.
+        if depth < MAX_DEPTH
+            && !entry.file_name().to_string_lossy().contains('@')
+            // fs::metadata follows symlinks, as icon themes rely on them.
+            && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
         {
-            index.entry(stem.to_owned()).or_default().push(path);
+            walk(&entry.path(), depth + 1, dirs);
         }
     }
 }
 
-fn theme_index(dir: &Path) -> Arc<Index> {
-    if let Some(index) = caches().indexes.get(dir) {
-        return index.clone();
+fn theme_dirs(theme: &Path) -> Arc<Vec<PathBuf>> {
+    if let Some(dirs) = caches().dirs.get(theme) {
+        return dirs.clone();
     }
-    let mut index = Index::new();
-    walk(dir, 0, &mut index);
-    let index = Arc::new(index);
-    caches().indexes.insert(dir.to_owned(), index.clone());
-    index
+    let mut dirs = vec![];
+    walk(theme, 0, &mut dirs);
+    let dirs = Arc::new(dirs);
+    caches().dirs.insert(theme.to_owned(), dirs.clone());
+    dirs
 }
 
 /// Bigger is better: prefer the largest size directory (small sizes are
@@ -182,22 +175,34 @@ pub fn resolve(icon: &str, dark: bool) -> Option<PathBuf> {
 }
 
 fn resolve_name(icon: &str, dark: bool) -> Option<PathBuf> {
+    find_in_themes(icon, dark, &base_dirs()).or_else(|| {
+        ["/usr/share/pixmaps", "/run/host/usr/share/pixmaps"]
+            .into_iter()
+            .flat_map(|d| {
+                EXTS.iter()
+                    .map(move |e| Path::new(d).join(format!("{icon}.{e}")))
+            })
+            .find(|p| p.is_file())
+    })
+}
+
+fn find_in_themes(icon: &str, dark: bool, bases: &[PathBuf]) -> Option<PathBuf> {
     let themes = if dark {
         DARK_BG_THEMES
     } else {
         LIGHT_BG_THEMES
     };
-    let bases = base_dirs();
-    let lookup = |candidates: &dyn Fn(&Index) -> Vec<PathBuf>| {
+    // The best match in the first theme folder that has any.
+    let lookup = |candidates: &dyn Fn(&Path) -> Vec<PathBuf>| {
         for theme in themes {
-            for base in &bases {
-                let dir = base.join(theme);
-                if !dir.is_dir() {
+            for base in bases {
+                let theme = base.join(theme);
+                if !theme.is_dir() {
                     continue;
                 }
-                let best = candidates(&theme_index(&dir))
-                    .into_iter()
-                    .filter(|p| p.exists())
+                let best = theme_dirs(&theme)
+                    .iter()
+                    .flat_map(|d| candidates(d))
                     .max_by_key(|p| size_score(p));
                 if best.is_some() {
                     return best;
@@ -207,27 +212,33 @@ fn resolve_name(icon: &str, dark: bool) -> Option<PathBuf> {
         None
     };
     let low = icon.to_lowercase();
-    lookup(&|index| index.get(icon).cloned().unwrap_or_default())
-        // Flatpak/reverse-DNS app IDs: "firefox" -> org.mozilla.firefox,
-        // "spotify" -> com.spotify.Client, "dolphin" -> org.kde.dolphin.
-        .or_else(|| {
-            lookup(&|index| {
-                index
-                    .iter()
-                    .filter(|(name, _)| name.to_lowercase().split('.').skip(1).any(|p| p == low))
-                    .flat_map(|(_, paths)| paths.iter().cloned())
-                    .collect()
-            })
-        })
-        .or_else(|| {
-            ["/usr/share/pixmaps", "/run/host/usr/share/pixmaps"]
-                .into_iter()
-                .flat_map(|d| {
-                    EXTS.iter()
-                        .map(move |e| Path::new(d).join(format!("{icon}.{e}")))
+    lookup(&|dir| {
+        EXTS.iter()
+            .map(|e| dir.join(format!("{icon}.{e}")))
+            .filter(|p| p.is_file())
+            .collect()
+    })
+    // Flatpak/reverse-DNS app IDs: "firefox" -> org.mozilla.firefox,
+    // "spotify" -> com.spotify.Client, "dolphin" -> org.kde.dolphin. This
+    // lists the folders, so it only runs when the exact name isn't found.
+    .or_else(|| {
+        lookup(&|dir| {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return vec![];
+            };
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    has_image_ext(p)
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s.to_lowercase().split('.').skip(1).any(|p| p == low))
+                        && p.is_file()
                 })
-                .find(|p| p.is_file())
+                .collect()
         })
+    })
 }
 
 /// Load `icon` as an RGBA image that fits in a `size`x`size` box, or None
@@ -319,6 +330,30 @@ mod tests {
         assert_eq!(p("/i/hicolor/256x256/apps/firefox.png"), (256, false));
         assert_eq!(p("/i/hicolor/32x32@2/apps/firefox.png"), (32, false));
         assert_eq!(p("/i/hicolor/scalable/apps/firefox.svg"), (512, true));
+    }
+
+    #[test]
+    fn theme_lookup() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let file = |rel: &str| -> anyhow::Result<PathBuf> {
+            let p = base.path().join(rel);
+            fs::create_dir_all(p.parent().ok_or_else(|| anyhow::anyhow!("parent"))?)?;
+            fs::write(&p, "")?;
+            Ok(p)
+        };
+        let dark48 = file("breeze-dark/apps/48/kate.svg")?;
+        file("breeze-dark/apps/16/kate.svg")?;
+        let light = file("breeze/apps/48/kate.svg")?;
+        let big = file("hicolor/256x256/apps/com.spotify.Client.png")?;
+        file("hicolor/32x32/apps/com.spotify.Client.png")?;
+        file("hicolor/48x48@2/apps/com.spotify.Client.png")?;
+        let bases = [base.path().to_owned()];
+        clear_caches();
+        assert_eq!(find_in_themes("kate", true, &bases), Some(dark48));
+        assert_eq!(find_in_themes("kate", false, &bases), Some(light));
+        assert_eq!(find_in_themes("spotify", true, &bases), Some(big));
+        assert_eq!(find_in_themes("nosuchicon", true, &bases), None);
+        Ok(())
     }
 
     #[test]
