@@ -33,6 +33,8 @@ The Rust hardware library implements the protocol from
 - **[Run commands](#run-commands) and [media keys](#media-keys):** launch
   a shell command in the focused window's folder, or control playback and
   volume.
+- **[Toggle keys](#toggle-keys-auto-run):** hold a key or chord down until
+  you press the keypad key again, e.g. auto-run in games.
 - **[Key icons](#key-icons):** show an image (PNG, JPEG, SVG, ...) or any
   installed theme icon such as `firefox` or `media-playback-start` on a key,
   with or without a title underneath.
@@ -192,6 +194,17 @@ It comes from the window caption, so in Dolphin turn on **Configure
 Dolphin → General → Show full path inside title bar**; other windows use
 your home folder. Inside a distrobox or toolbox, commands run on the host
 through `distrobox-host-exec`.
+
+### Toggle keys (auto-run)
+
+Prefix a shortcut with `toggle:` to hold it down until you press the keypad
+key again, for example `toggle:w` to keep walking forward in a game, or
+`toggle:shift+w` to keep sprinting. While held, the key turns green on the
+keypad. Switching to a different window, saving the config, or stopping the
+daemon releases every held key, so W doesn't keep typing into other apps.
+
+A toggle takes one chord (keys, modifiers, or mouse buttons) without timing
+or commas, and needs the built-in **uinput** injector.
 
 ### Multiple pages
 

@@ -718,7 +718,8 @@ impl Render for Editor {
                 "Type a shortcut or use Record. Use + for keys or buttons pressed together and commas \
                  for steps in order. Use @500 to hold an input for 500 ms or wait:300 to pause for 300 ms. \
                  Media keys: playpause, next, prev, mute, volumeup, volumedown. Start with run: to run \
-                 a shell command instead; {dir} is the focused window's folder.",
+                 a shell command instead; {dir} is the focused window's folder. Start with toggle: to \
+                 hold one chord down until the key is pressed again, e.g. toggle:w.",
             ));
         if self.recording {
             details = details.child(

@@ -20,22 +20,34 @@ use std::{
     thread,
 };
 
-const PREFIX: &str = "run:";
+fn strip<'a>(shortcut: &'a str, prefix: &str) -> Option<&'a str> {
+    let s = shortcut.trim();
+    s.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| s[prefix.len()..].trim())
+}
 
 /// The command of a `run:` shortcut, or None for an ordinary shortcut.
 pub fn command(shortcut: &str) -> Option<&str> {
-    let s = shortcut.trim();
-    s.get(..PREFIX.len())
-        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
-        .map(|_| s[PREFIX.len()..].trim())
+    strip(shortcut, "run:")
 }
 
-/// Check a binding's shortcut: a `run:` command or keys to inject.
+/// The chord of a `toggle:` shortcut, which holds it down until the key is
+/// pressed again (e.g. `toggle:w` to keep walking in a game).
+pub fn toggle(shortcut: &str) -> Option<&str> {
+    strip(shortcut, "toggle:")
+}
+
+/// Check a binding's shortcut: a `run:` command, a `toggle:` chord, or keys
+/// to inject.
 pub fn validate(shortcut: &str) -> Result<()> {
     if let Some(cmd) = command(shortcut) {
         ensure!(!cmd.is_empty(), "run: needs a command");
         ensure!(cmd.len() <= 8192, "command too long");
         return Ok(());
+    }
+    if let Some(chord) = toggle(shortcut) {
+        return crate::inject::chord(chord).map(drop);
     }
     crate::inject::parse(shortcut).map(drop)
 }
@@ -146,6 +158,10 @@ mod tests {
         assert_eq!(command("r"), None);
         validate("run: kate {dir}")?;
         validate("ctrl+shift+t")?;
+        assert_eq!(toggle(" Toggle: shift+w"), Some("shift+w"));
+        assert_eq!(toggle("run: x"), None);
+        validate("toggle:w")?;
+        assert!(validate("toggle:w,s").is_err());
         assert!(validate("run:  ").is_err());
         assert!(validate("ctrl+nosuchkey").is_err());
         Ok(())

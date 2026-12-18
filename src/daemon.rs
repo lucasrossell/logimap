@@ -62,9 +62,20 @@ enum Action {
     Keys(Vec<inject::Step>),
     /// A `run:` command and the focused window's caption.
     Run(String, Option<String>),
+    /// Press a `toggle:` chord and leave it down.
+    Hold(Vec<u16>),
+    /// Let go of held `toggle:` chords.
+    Release(Vec<Vec<u16>>),
+}
+/// Work for the input thread.
+enum Input {
+    Steps(Vec<inject::Step>),
+    Hold(Vec<u16>),
+    Release(Vec<Vec<u16>>),
 }
 enum Message {
-    Focus(String, String),
+    /// Window class, caption and process id.
+    Focus(String, String, i32),
     Press(Button),
 }
 struct Focus(SyncSender<Message>);
@@ -75,7 +86,7 @@ impl Focus {
         class: &str,
         _resource: &str,
         title: &str,
-        _pid: i32,
+        pid: i32,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] bus: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
@@ -92,11 +103,12 @@ impl Focus {
             ));
         }
         self.0
-            .try_send(Message::Focus(class.into(), title.into()))
+            .try_send(Message::Focus(class.into(), title.into(), pid))
             .map_err(|_| zbus::fdo::Error::Failed("busy".into()))
     }
 }
-type Job = (Arc<Config>, String, usize);
+/// Config, profile, page, and the held `toggle:` keys as a GRID_i bit mask.
+type Job = (Arc<Config>, String, usize, u16);
 type Pending = Arc<Mutex<Option<Job>>>;
 fn display(tx: SyncSender<Message>, next: Pending, wake: mpsc::Receiver<()>) {
     let mut current = None;
@@ -138,8 +150,8 @@ fn display(tx: SyncSender<Message>, next: Pending, wake: mpsc::Receiver<()>) {
                         current = Some(job);
                         dirty = true;
                     }
-                    if dirty && let Some((cfg, name, page)) = &current {
-                        let key = (name.clone(), *page);
+                    if dirty && let Some((cfg, name, page, held)) = &current {
+                        let key = (name.clone(), *page, *held);
                         if cache.len() >= 32 {
                             cache.clear();
                         }
@@ -147,7 +159,7 @@ fn display(tx: SyncSender<Message>, next: Pending, wake: mpsc::Receiver<()>) {
                             if !cache.contains_key(&key) {
                                 cache.insert(
                                     key.clone(),
-                                    render::tiles(&cfg.profiles[name], *page)?,
+                                    render::tiles_held(&cfg.profiles[name], *page, *held)?,
                                 );
                             }
                             paint(&mut device, &cache[&key])
@@ -175,7 +187,9 @@ struct State {
     cfg: Arc<Config>,
     name: String,
     pages: HashMap<String, usize>,
-    focus: Option<(String, String)>,
+    focus: Option<(String, String, i32)>,
+    /// Chords held down by `toggle:` keys.
+    held: Vec<Vec<u16>>,
     dirty: bool,
 }
 impl State {
@@ -185,10 +199,13 @@ impl State {
             cfg: Arc::new(cfg),
             pages: HashMap::new(),
             focus: None,
+            held: vec![],
             dirty: true,
         }
     }
-    fn reload(&mut self, new: Config) {
+    /// Apply a new config; returns the held chords to release, since the
+    /// binding that would let go of one may be gone.
+    fn reload(&mut self, new: Config) -> Vec<Vec<u16>> {
         self.pages.retain(|key, i| {
             if let Some(p) = new.profiles.get(key) {
                 *i = (*i).min(p.count() - 1);
@@ -200,32 +217,64 @@ impl State {
         self.name = self
             .focus
             .as_ref()
-            .map_or(&*new.default_profile, |(c, t)| new.resolve(c, t))
+            .map_or(&*new.default_profile, |(c, t, _)| new.resolve(c, t))
             .to_owned();
         self.cfg = Arc::new(new);
         self.dirty = true;
+        std::mem::take(&mut self.held)
     }
     fn page(&self) -> usize {
         self.pages.get(&self.name).copied().unwrap_or(0)
     }
+    fn toggle_chord(&self, i: usize) -> Option<Vec<u16>> {
+        let b = self.cfg.profiles[&self.name]
+            .page(self.page())
+            .get(&format!("GRID_{i}"))?;
+        inject::chord(commands::toggle(&b.shortcut)?).ok()
+    }
     fn paint_job(&mut self) -> Option<Job> {
-        std::mem::take(&mut self.dirty).then(|| (self.cfg.clone(), self.name.clone(), self.page()))
+        let held = (0..9)
+            .filter(|&i| self.toggle_chord(i).is_some_and(|c| self.held.contains(&c)))
+            .fold(0, |mask, i| mask | 1 << i);
+        std::mem::take(&mut self.dirty)
+            .then(|| (self.cfg.clone(), self.name.clone(), self.page(), held))
     }
     fn handle(&mut self, msg: Message) -> Option<Action> {
         let profile = &self.cfg.profiles[&self.name];
         match msg {
-            Message::Focus(c, t) => {
+            Message::Focus(c, t, pid) => {
                 let name = self.cfg.resolve(&c, &t);
                 if self.name != name {
                     self.name = name.to_owned();
                     self.dirty = true;
                 }
-                self.focus = Some((c, t));
+                // Caption changes re-send focus for the same window; only a
+                // real switch lets go of held keys, so W doesn't keep typing
+                // into whatever you switched to.
+                let switched = self
+                    .focus
+                    .as_ref()
+                    .is_none_or(|(oc, _, op)| (oc, *op) != (&c, pid));
+                self.focus = Some((c, t, pid));
+                if switched && !self.held.is_empty() {
+                    self.dirty = true;
+                    return Some(Action::Release(std::mem::take(&mut self.held)));
+                }
             }
             Message::Press(Button::Grid(i)) => {
+                if let Some(chord) = self.toggle_chord(i as usize) {
+                    self.dirty = true;
+                    return Some(match self.held.iter().position(|c| *c == chord) {
+                        Some(n) => Action::Release(vec![self.held.remove(n)]),
+                        None => {
+                            self.held.push(chord.clone());
+                            Action::Hold(chord)
+                        }
+                    });
+                }
                 let b = profile.page(self.page()).get(&format!("GRID_{i}"))?;
                 if let Some(cmd) = commands::command(&b.shortcut) {
-                    let caption = self.focus.as_ref().map(|(_, t)| t.clone());
+                    let caption = self.focus.as_ref().map(|(_, t, _)| t.clone());
                     return Some(Action::Run(cmd.to_owned(), caption));
                 }
                 return inject::parse(&b.shortcut).ok().map(Action::Keys);
@@ -269,7 +318,7 @@ pub fn run(config: Config, path: PathBuf) -> Result<()> {
             }
         }
     });
-    let (send, receive) = mpsc::sync_channel::<Vec<inject::Step>>(16);
+    let (send, receive) = mpsc::sync_channel::<Input>(16);
     let worker = thread::spawn(move || {
         let mut backend = inject::Injector::open().ok();
         if backend.is_some() {
@@ -277,17 +326,42 @@ pub fn run(config: Config, path: PathBuf) -> Result<()> {
         } else {
             diagnostic!("uinput unavailable, keyboard fallback only");
         }
-        while let Ok(steps) = receive.recv() {
+        let mut held: Vec<Vec<u16>> = vec![];
+        while let Ok(input) = receive.recv() {
             if STOP.load(Ordering::Relaxed) {
                 break;
             }
-            let result = match &mut backend {
-                Some(i) => i.run(&steps),
-                None => inject::fallback(&steps),
+            let result = match (input, &mut backend) {
+                (Input::Steps(steps), Some(i)) => i.run(&steps),
+                (Input::Steps(steps), None) => inject::fallback(&steps),
+                (Input::Hold(chord), Some(i)) => {
+                    held.push(chord.clone());
+                    i.hold(&chord)
+                }
+                (Input::Hold(_), None) => Err(anyhow::anyhow!("toggle keys require uinput")),
+                (Input::Release(chords), backend) => {
+                    let mut result = Ok(());
+                    for chord in chords {
+                        if let Some(n) = held.iter().position(|c| *c == chord) {
+                            held.remove(n);
+                            if let Some(i) = backend.as_mut() {
+                                result = result.and(i.release(&chord));
+                            }
+                        }
+                    }
+                    result
+                }
             };
             if let Err(e) = result {
                 diagnostic!("Input failed: {e}");
+                // Destroying the old virtual devices lets go of their keys.
+                held.clear();
                 backend = inject::Injector::open().ok();
+            }
+        }
+        if let Some(i) = backend.as_mut() {
+            for chord in held {
+                let _ = i.release(&chord);
             }
         }
     });
@@ -306,7 +380,12 @@ pub fn run(config: Config, path: PathBuf) -> Result<()> {
             if RELOAD.swap(false, Ordering::Relaxed) || last != updated {
                 last = updated;
                 match Config::load(&path) {
-                    Ok(new) => state.reload(new),
+                    Ok(new) => {
+                        let held = state.reload(new);
+                        if !held.is_empty() {
+                            let _ = send.send(Input::Release(held));
+                        }
+                    }
                     Err(e) => diagnostic!("Keeping previous configuration: {e:#}"),
                 }
             }
@@ -320,9 +399,17 @@ pub fn run(config: Config, path: PathBuf) -> Result<()> {
         if let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
             match state.handle(msg) {
                 Some(Action::Keys(steps)) => {
-                    if send.try_send(steps).is_err() {
+                    if send.try_send(Input::Steps(steps)).is_err() {
                         diagnostic!("Macro queue full");
                     }
+                }
+                // Wait for room rather than drop these: a lost release
+                // would leave a key stuck down.
+                Some(Action::Hold(chord)) => {
+                    let _ = send.send(Input::Hold(chord));
+                }
+                Some(Action::Release(chords)) => {
+                    let _ = send.send(Input::Release(chords));
                 }
                 Some(Action::Run(cmd, caption)) => {
                     if let Err(e) = commands::run(&cmd, caption.as_deref()) {
@@ -367,7 +454,7 @@ mod tests {
             .or_default()
             .shortcut = "run: kate {dir}".into();
         state.reload(cfg2);
-        state.handle(Message::Focus("app".into(), "/tmp — Dolphin".into()));
+        state.handle(Message::Focus("app".into(), "/tmp — Dolphin".into(), 1));
         assert_eq!(
             state.handle(Message::Press(Button::Grid(1))),
             Some(Action::Run(
@@ -376,14 +463,14 @@ mod tests {
             ))
         );
         state.reload(cfg.clone());
-        state.handle(Message::Focus("ZED".into(), String::new()));
+        state.handle(Message::Focus("ZED".into(), String::new(), 2));
         assert_eq!(
-            state.paint_job().map(|(_, n, i)| (n, i)),
+            state.paint_job().map(|(_, n, i, _)| (n, i)),
             Some(("zed".into(), 0))
         );
         state.handle(Message::Press(Button::Next));
         assert!(state.paint_job().is_none());
-        state.handle(Message::Focus("other".into(), String::new()));
+        state.handle(Message::Focus("other".into(), String::new(), 3));
         assert_eq!(state.page(), 2);
         state.handle(Message::Press(Button::Next));
         assert_eq!(state.page(), 0);
@@ -394,6 +481,39 @@ mod tests {
         assert!(state.paint_job().is_some());
         state.reload(cfg);
         assert!(state.paint_job().is_some());
+        Ok(())
+    }
+    #[test]
+    fn toggles() -> Result<()> {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"profiles":{"default":{"keys":{"GRID_3":{"shortcut":"toggle:shift+w"},"GRID_4":{"shortcut":"toggle:w"}}}}}"#,
+        )?;
+        cfg.validate()?;
+        let mut state = State::new(cfg.clone());
+        let press = |s: &mut State, i| s.handle(Message::Press(Button::Grid(i)));
+        let mask = |s: &mut State| s.paint_job().map(|j| j.3);
+        assert_eq!(mask(&mut state), Some(0));
+        state.handle(Message::Focus("game".into(), "Game".into(), 7));
+        assert_eq!(press(&mut state, 4), Some(Action::Hold(vec![17])));
+        assert_eq!(press(&mut state, 3), Some(Action::Hold(vec![42, 17])));
+        assert_eq!(mask(&mut state), Some(0b11000));
+        // A caption change in the same window keeps the keys down.
+        assert_eq!(
+            state.handle(Message::Focus("game".into(), "Level 2".into(), 7)),
+            None
+        );
+        assert_eq!(press(&mut state, 4), Some(Action::Release(vec![vec![17]])));
+        assert_eq!(mask(&mut state), Some(0b01000));
+        // Switching windows lets go of everything.
+        assert_eq!(
+            state.handle(Message::Focus("konsole".into(), String::new(), 8)),
+            Some(Action::Release(vec![vec![42, 17]]))
+        );
+        assert_eq!(mask(&mut state), Some(0));
+        // So does reloading the config.
+        assert_eq!(press(&mut state, 4), Some(Action::Hold(vec![17])));
+        assert_eq!(state.reload(cfg), vec![vec![17]]);
+        assert_eq!(mask(&mut state), Some(0));
         Ok(())
     }
     #[test]
@@ -444,7 +564,7 @@ mod tests {
         };
         assert!(send(&other).is_err());
         send(&owner)?;
-        assert!(matches!(rx.try_recv(),Ok(Message::Focus(c,t)) if c=="app"&&t=="title"));
+        assert!(matches!(rx.try_recv(),Ok(Message::Focus(c,t,42)) if c=="app"&&t=="title"));
         Ok(())
     }
 }

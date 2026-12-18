@@ -95,6 +95,26 @@ pub fn parse(text: &str) -> Result<Vec<Step>> {
     }
     Ok(steps)
 }
+/// Parse the one chord of a `toggle:` key: keys, modifiers or mouse buttons
+/// pressed together, without steps or timing.
+pub fn chord(text: &str) -> Result<Vec<u16>> {
+    let t = text.to_ascii_lowercase();
+    ensure!(
+        !t.contains(',') && !t.contains("wait:"),
+        "a toggle takes one chord"
+    );
+    // "@500" is a hold time; a bare "@" (e.g. ctrl+@) is the symbol.
+    ensure!(
+        !t.split('@')
+            .skip(1)
+            .any(|s| s.trim_start().starts_with(|c: char| c.is_ascii_digit())),
+        "a toggle can't have a hold time"
+    );
+    match parse(text)?.as_slice() {
+        [Step::Chord(keys, _)] => Ok(keys.clone()),
+        _ => bail!("a toggle takes one chord"),
+    }
+}
 fn sleep(ms: u64) -> Result<()> {
     let until = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < until {
@@ -175,20 +195,29 @@ impl Injector {
         sleep(50)?;
         Ok(Self { keyboard, mouse })
     }
+    fn emit(&mut self, key: u16, down: bool) -> Result<()> {
+        let device = if key >= 272 {
+            &mut self.mouse
+        } else {
+            &mut self.keyboard
+        };
+        device.emit(&[*KeyEvent::new(KeyCode(key), i32::from(down))])?;
+        Ok(())
+    }
     pub fn run(&mut self, steps: &[Step]) -> Result<()> {
-        play(
-            steps,
-            |key, down| {
-                let device = if key >= 272 {
-                    &mut self.mouse
-                } else {
-                    &mut self.keyboard
-                };
-                device.emit(&[*KeyEvent::new(KeyCode(key), i32::from(down))])?;
-                Ok(())
-            },
-            sleep,
-        )
+        play(steps, |key, down| self.emit(key, down), sleep)
+    }
+    /// Press a chord and leave it down, for a `toggle:` key.
+    pub fn hold(&mut self, keys: &[u16]) -> Result<()> {
+        keys.iter().try_for_each(|&k| self.emit(k, true))
+    }
+    /// Let go of a held chord, in reverse order. Every key is tried even if
+    /// one fails, so nothing stays stuck down.
+    pub fn release(&mut self, keys: &[u16]) -> Result<()> {
+        keys.iter()
+            .rev()
+            .map(|&k| self.emit(k, false))
+            .fold(Ok(()), Result::and)
     }
 }
 fn command(cmd: &mut Command) -> Result<()> {
@@ -316,6 +345,17 @@ mod tests {
         assert_eq!(parse("+")?, parse("shift+equal")?);
         assert_eq!(parse("super+meta+logo+a")?, parse("logo+a")?);
         assert_eq!(parse("enter+return")?, [Step::Chord(vec![28], Some(50))]);
+        Ok(())
+    }
+    #[test]
+    fn chords() -> Result<()> {
+        assert_eq!(chord("w")?, [17]);
+        assert_eq!(chord("shift+W")?, [42, 17]);
+        assert_eq!(chord("ctrl+@")?, [29, 42, 3]);
+        assert_eq!(chord("w+mouse_right")?, [17, 273]);
+        for bad in ["w,s", "w@500", "@@500", "wait:100", "", "nosuchkey"] {
+            assert!(chord(bad).is_err(), "{bad}");
+        }
         Ok(())
     }
     #[test]

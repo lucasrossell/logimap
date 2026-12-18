@@ -112,8 +112,8 @@ fn block_height(lines: usize, size: f32) -> i32 {
     (size as i32 + LINE_GAP) * lines as i32 - LINE_GAP
 }
 /// An icon, with the key's title as a label of up to two lines under it.
-fn icon_tile(f: &Font, profile: &Profile, icon: &RgbaImage, title: &str, b: u32) -> RgbImage {
-    let mut img = RgbImage::from_pixel(118, 118, Rgb(profile.bg_color));
+fn icon_tile(f: &Font, [bg, fg]: Colors, icon: &RgbaImage, title: &str, b: u32) -> RgbImage {
+    let mut img = RgbImage::from_pixel(118, 118, Rgb(bg));
     let (lines, size) = if title.is_empty() {
         (vec![], 0.)
     } else {
@@ -140,21 +140,28 @@ fn icon_tile(f: &Font, profile: &Profile, icon: &RgbaImage, title: &str, b: u32)
             blend(px, [r, g, bl], a);
         }
     }
-    draw_lines(
-        &mut img,
-        f,
-        &lines,
-        size,
-        top + b as i32 + 6,
-        profile.fg_color,
-    );
+    draw_lines(&mut img, f, &lines, size, top + b as i32 + 6, fg);
     img
 }
+/// Background and text colors.
+type Colors = [[u8; 3]; 2];
+/// Colors of a `toggle:` key while it holds its chord down.
+const HELD: Colors = [[40, 150, 70], [255; 3]];
 pub fn tiles(profile: &Profile, page: usize) -> Result<Vec<Vec<u8>>> {
+    tiles_held(profile, page, 0)
+}
+/// Like `tiles`, with the keys in the `held` bit mask (bit i = GRID_i)
+/// highlighted as held `toggle:` keys.
+pub fn tiles_held(profile: &Profile, page: usize, held: u16) -> Result<Vec<Vec<u8>>> {
     let f = font()?;
-    let dark = is_dark(profile.bg_color);
     let keys: Vec<_> = (0..9)
         .map(|i| {
+            let colors = if held & (1 << i) != 0 {
+                HELD
+            } else {
+                [profile.bg_color, profile.fg_color]
+            };
+            let dark = is_dark(colors[0]);
             let b = profile.page(page).get(&format!("GRID_{i}"));
             let title = b.map_or("", |b| b.title.trim());
             let box_size = if title.is_empty() {
@@ -167,7 +174,7 @@ pub fn tiles(profile: &Profile, page: usize) -> Result<Vec<Vec<u8>>> {
                 .filter(|b| !b.icon.trim().is_empty())
                 .and_then(|b| icons::load(&b.icon, box_size, dark))
                 .map(|img| (img, box_size));
-            (title, icon)
+            (title, icon, colors)
         })
         .collect();
     // Text keys share one font size, so the page looks even; icon keys size
@@ -176,7 +183,7 @@ pub fn tiles(profile: &Profile, page: usize) -> Result<Vec<Vec<u8>>> {
         .into_iter()
         .find_map(|s| {
             keys.iter()
-                .map(|(t, icon)| {
+                .map(|(t, icon, _)| {
                     if icon.is_some() {
                         Some(vec![])
                     } else {
@@ -189,13 +196,13 @@ pub fn tiles(profile: &Profile, page: usize) -> Result<Vec<Vec<u8>>> {
         .context("layout failed")?;
     keys.into_iter()
         .zip(layouts)
-        .map(|((title, icon), lines)| {
+        .map(|((title, icon, colors), lines)| {
             let img = match icon {
-                Some((icon, b)) => icon_tile(f, profile, &icon, title, b),
+                Some((icon, b)) => icon_tile(f, colors, &icon, title, b),
                 None => {
-                    let mut img = RgbImage::from_pixel(118, 118, Rgb(profile.bg_color));
+                    let mut img = RgbImage::from_pixel(118, 118, Rgb(colors[0]));
                     let top = (118 - block_height(lines.len(), size)) / 2;
-                    draw_lines(&mut img, f, &lines, size, top, profile.fg_color);
+                    draw_lines(&mut img, f, &lines, size, top, colors[1]);
                     img
                 }
             };
@@ -271,6 +278,20 @@ mod tests {
             alone > 5000 && labelled > 3000 && alone > labelled,
             "{alone} {labelled}"
         );
+        Ok(())
+    }
+    #[test]
+    fn held_toggle_keys() -> Result<()> {
+        let mut p = Profile::default();
+        for k in ["GRID_0", "GRID_1"] {
+            p.keys.entry(k.into()).or_default().title = "Auto W".into();
+        }
+        let plain = tiles(&p, 0)?;
+        let held = tiles_held(&p, 0, 0b10)?;
+        assert_eq!(plain[0], held[0]);
+        assert_ne!(plain[1], held[1]);
+        let px = *image::load_from_memory(&held[1])?.to_rgb8().get_pixel(2, 2);
+        assert!(px.0[1] > 130 && px.0[0] < 60, "{px:?}");
         Ok(())
     }
 }
