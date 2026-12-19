@@ -1,10 +1,11 @@
 //! Resolve and rasterize key icons.
 //!
-//! A key's `icon` is either a path to an image file (PNG, JPEG, WebP, GIF or
-//! SVG) or a freedesktop icon name such as `firefox` or
-//! `media-playback-start`, looked up in the installed icon themes, Flatpak
-//! app icons included. Inside a distrobox or toolbox container the host's
-//! themes under `/run/host` are searched too.
+//! A key's `icon` is a path to an image file (PNG, JPEG, WebP, GIF or SVG), a
+//! freedesktop icon name such as `firefox` or `media-playback-start`, or
+//! glyphs drawn with the profile's icon font (see [`kind`]). Icon names are
+//! looked up in the installed icon themes, Flatpak app icons included.
+//! Inside a distrobox or toolbox container the host's themes under
+//! `/run/host` are searched too.
 use image::{Rgba, RgbaImage, imageops::FilterType};
 use std::{
     collections::{HashMap, HashSet},
@@ -66,6 +67,39 @@ fn has_image_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// What a key's `icon` value refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An image file: it contains `/` or has an image extension.
+    Path,
+    /// A word of ASCII letters, digits and `-_.+`, such as `firefox`: a
+    /// theme icon name, or glyphs when no theme has it.
+    Name,
+    /// Glyphs to draw with the icon font, such as a Nerd Font symbol.
+    Glyphs,
+}
+
+pub fn kind(icon: &str) -> Kind {
+    let icon = icon.trim();
+    if icon.contains('/') || icon == "~" || has_image_ext(Path::new(icon)) {
+        Kind::Path
+    } else if icon.len() > 1
+        && icon.bytes().any(|c| c.is_ascii_alphabetic())
+        && icon
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
+    {
+        Kind::Name
+    } else {
+        Kind::Glyphs
+    }
+}
+
+/// The longest `icon` value: file paths may be long, glyphs and names not.
+pub fn max_len(icon: &str) -> usize {
+    if kind(icon) == Kind::Path { 4096 } else { 64 }
 }
 
 fn base_dirs() -> Vec<PathBuf> {
@@ -158,12 +192,11 @@ fn expand(icon: &str) -> Option<PathBuf> {
 /// means the icon will sit on a dark background.
 pub fn resolve(icon: &str, dark: bool) -> Option<PathBuf> {
     let icon = icon.trim();
-    if icon.is_empty() {
-        return None;
-    }
-    if icon.contains('/') || has_image_ext(Path::new(icon)) {
+    match kind(icon) {
+        Kind::Glyphs => return None,
         // Not cached: the file may be created or replaced while running.
-        return expand(icon).filter(|p| p.is_file());
+        Kind::Path => return expand(icon).filter(|p| p.is_file()),
+        Kind::Name => {}
     }
     let key = (icon.to_owned(), dark);
     if let Some(found) = caches().names.get(&key) {
@@ -242,12 +275,17 @@ fn find_in_themes(icon: &str, dark: bool, bases: &[PathBuf]) -> Option<PathBuf> 
 }
 
 /// Load `icon` as an RGBA image that fits in a `size`x`size` box, or None
-/// if it can't be found or decoded.
+/// if it is glyphs or can't be found or decoded.
 pub fn load(icon: &str, size: u32, dark: bool) -> Option<Arc<RgbaImage>> {
     let Some(path) = resolve(icon, dark) else {
         let icon = icon.trim();
-        if !icon.is_empty() && caches().warned.insert(icon.to_owned()) {
-            diagnostic!("Icon not found: {icon:?}");
+        let kind = kind(icon);
+        if kind != Kind::Glyphs && caches().warned.insert(icon.to_owned()) {
+            if kind == Kind::Name {
+                diagnostic!("Icon not found: {icon:?}; drawing it as text");
+            } else {
+                diagnostic!("Icon not found: {icon:?}");
+            }
         }
         return None;
     };
@@ -354,6 +392,21 @@ mod tests {
         assert_eq!(find_in_themes("spotify", true, &bases), Some(big));
         assert_eq!(find_in_themes("nosuchicon", true, &bases), None);
         Ok(())
+    }
+
+    #[test]
+    fn kinds() {
+        for path in ["~/icons/play.png", "/usr/share/a.svg", "logo.PNG", "~"] {
+            assert_eq!(kind(path), Kind::Path, "{path}");
+        }
+        for name in ["firefox", "org.kde.dolphin", "media-playback-start", "F1"] {
+            assert_eq!(kind(name), Kind::Name, "{name}");
+        }
+        for glyph in ["\u{e62b}", "★", "", "+", "A", "12", "a b"] {
+            assert_eq!(kind(glyph), Kind::Glyphs, "{glyph}");
+        }
+        assert_eq!(max_len("/a.png"), 4096);
+        assert_eq!(max_len("\u{e62b}"), 64);
     }
 
     #[test]

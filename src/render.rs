@@ -1,17 +1,24 @@
 use crate::{config::Profile, icons};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use image::{Rgb, RgbImage, RgbaImage};
-use std::{cell::RefCell, path::PathBuf, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 use swash::{
     FontRef,
     scale::{Render, ScaleContext, Source},
     zeno::Format,
 };
-/// The key font. Glyphs are read from the font file when drawn, so this costs
+/// A key font. Glyphs are read from the font file when drawn, so this costs
 /// about the file's size; rasterizers that pre-build every outline take ~19 MB
 /// for DejaVu Sans Bold's 6,000 glyphs.
-struct Font {
+pub struct Font {
     data: Vec<u8>,
+    index: usize,
 }
 struct Metrics {
     xmin: i32,
@@ -24,12 +31,16 @@ thread_local! {
     static SCALER: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
 }
 impl Font {
-    fn new(data: Vec<u8>) -> Option<Self> {
-        FontRef::from_index(&data, 0)?;
-        Some(Self { data })
+    fn new(data: Vec<u8>, index: usize) -> Option<Self> {
+        FontRef::from_index(&data, index)?;
+        Some(Self { data, index })
     }
     fn face(&self) -> Option<FontRef<'_>> {
-        FontRef::from_index(&self.data, 0)
+        FontRef::from_index(&self.data, self.index)
+    }
+    /// The glyph for `c`, or 0 when the font lacks it.
+    pub fn lookup_glyph_index(&self, c: char) -> u16 {
+        self.face().map_or(0, |f| f.charmap().map(c))
     }
     fn advance(&self, c: char, size: f32) -> f32 {
         self.face().map_or(0., |f| {
@@ -38,18 +49,20 @@ impl Font {
                 .advance_width(f.charmap().map(c))
         })
     }
+    /// The glyph's advance and ink box; this renders the glyph, so use
+    /// [`Font::advance`] when only the advance is needed.
     fn metrics(&self, c: char, size: f32) -> Metrics {
-        Metrics {
+        self.rasterize(c, size).0
+    }
+    /// An 8-bit coverage mask of `c`, as rows of `width` bytes.
+    fn rasterize(&self, c: char, size: f32) -> (Metrics, Vec<u8>) {
+        let mut m = Metrics {
             xmin: 0,
             ymin: 0,
             width: 0,
             height: 0,
             advance_width: self.advance(c, size),
-        }
-    }
-    /// An 8-bit coverage mask of `c`, as rows of `width` bytes.
-    fn rasterize(&self, c: char, size: f32) -> (Metrics, Vec<u8>) {
-        let mut m = self.metrics(c, size);
+        };
         let Some(face) = self.face() else {
             return (m, vec![]);
         };
@@ -69,23 +82,80 @@ impl Font {
         (m, image.data)
     }
 }
-static FONT: OnceLock<Font> = OnceLock::new();
-fn font() -> Result<&'static Font> {
-    if let Some(f) = FONT.get() {
-        return Ok(f);
+const MAX_FONT: u64 = 32 * 1024 * 1024;
+static CACHE: Mutex<BTreeMap<(PathBuf, u32), Arc<Font>>> = Mutex::new(BTreeMap::new());
+static SYSTEM: OnceLock<Vec<SystemFont>> = OnceLock::new();
+/// An installed font face, named like "DejaVu Sans Bold".
+pub struct SystemFont {
+    pub name: String,
+    path: PathBuf,
+    index: u32,
+}
+fn face_name(f: &fontdb::FaceInfo) -> Option<String> {
+    use fontdb::{Stretch, Style};
+    let mut name = f.families.first()?.0.clone();
+    if f.stretch != Stretch::Normal {
+        name += &format!(" {:?}", f.stretch);
     }
-    let known = ["dejavu-sans-fonts", "dejavu", "truetype/dejavu"]
-        .map(|dir| PathBuf::from(format!("/usr/share/fonts/{dir}/DejaVuSans-Bold.ttf")));
-    // Fontconfig finds a user-installed copy, e.g. under ~/.local/share/fonts
-    // on an immutable system, or else the closest bold sans.
-    for path in known.into_iter().chain(fc_match("DejaVu Sans:style=Bold")) {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Some(f) = Font::new(bytes)
-        {
-            return Ok(FONT.get_or_init(|| f));
-        }
+    let weight = match f.weight.0 {
+        0..=149 => "Thin",
+        150..=249 => "ExtraLight",
+        250..=349 => "Light",
+        350..=449 => "Regular",
+        450..=549 => "Medium",
+        550..=649 => "SemiBold",
+        650..=749 => "Bold",
+        750..=849 => "ExtraBold",
+        _ => "Black",
+    };
+    if weight != "Regular" || (f.style == Style::Normal && f.stretch == Stretch::Normal) {
+        name = format!("{name} {weight}");
     }
-    anyhow::bail!("install DejaVu Sans Bold")
+    match f.style {
+        Style::Normal => {}
+        Style::Italic => name += " Italic",
+        Style::Oblique => name += " Oblique",
+    }
+    Some(name)
+}
+/// Installed font faces from the fontconfig directories, sorted by name.
+/// The list is scanned once per process.
+pub fn system_fonts() -> &'static [SystemFont] {
+    SYSTEM.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut fonts: Vec<_> = db
+            .faces()
+            .filter_map(|f| match &f.source {
+                fontdb::Source::File(path) => Some(SystemFont {
+                    name: face_name(f)?,
+                    path: path.clone(),
+                    index: f.index,
+                }),
+                _ => None,
+            })
+            .collect();
+        fonts.sort_by(|a, b| {
+            (a.name.to_lowercase(), &a.name, &a.path).cmp(&(
+                b.name.to_lowercase(),
+                &b.name,
+                &b.path,
+            ))
+        });
+        fonts.dedup_by(|a, b| a.name == b.name);
+        fonts
+    })
+}
+pub fn default_font_path() -> Result<PathBuf> {
+    ["dejavu-sans-fonts", "dejavu", "truetype/dejavu"]
+        .into_iter()
+        .map(|dir| PathBuf::from(format!("/usr/share/fonts/{dir}/DejaVuSans-Bold.ttf")))
+        .find(|p| p.is_file())
+        // Fontconfig finds a user-installed copy, e.g. under
+        // ~/.local/share/fonts on an immutable system, or else the closest
+        // bold sans.
+        .or_else(|| fc_match("DejaVu Sans:style=Bold"))
+        .context("install DejaVu Sans Bold")
 }
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let out = std::process::Command::new("fc-match")
@@ -98,18 +168,82 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
     let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     path.is_file().then_some(path)
 }
-fn width(f: &Font, s: &str, size: f32) -> f32 {
-    s.chars().map(|c| f.metrics(c, size).advance_width).sum()
+fn resolve(path: &str) -> Result<PathBuf> {
+    let path = path.trim();
+    let p = match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join(rest),
+        None => PathBuf::from(path),
+    };
+    ensure!(
+        p.is_absolute(),
+        "font path must be absolute or start with ~/"
+    );
+    Ok(p)
 }
-const TEXT_SIZES: [f32; 8] = [20., 18., 16., 14., 12., 11., 10., 9.];
-const LABEL_SIZES: [f32; 7] = [15., 14., 13., 12., 11., 10., 9.];
+/// Loads an installed font by face name (see [`system_fonts`]), or a font file
+/// when `font` starts with `/` or `~/`. `None` loads DejaVu Sans Bold.
+/// Fonts are cached by file and face index.
+pub fn load_font(font: Option<&str>) -> Result<Arc<Font>> {
+    let (path, index) = match font.map(str::trim) {
+        None => (default_font_path()?, 0),
+        Some(p) if p.starts_with('/') || p.starts_with("~/") => (resolve(p)?, 0),
+        Some(name) => system_fonts()
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| (f.path.clone(), f.index))
+            .with_context(|| format!("font {name:?} is not installed"))?,
+    };
+    let mut cache = CACHE.lock().map_err(|_| anyhow!("font cache poisoned"))?;
+    let key = (path, index);
+    if let Some(f) = cache.get(&key) {
+        return Ok(f.clone());
+    }
+    let path = &key.0;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open font {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "font path must be a regular file"
+    );
+    let mut data = vec![];
+    file.take(MAX_FONT + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_FONT, "font exceeds 32 MiB");
+    let font = Arc::new(
+        Font::new(data, key.1 as usize)
+            .with_context(|| format!("cannot parse font {}", path.display()))?,
+    );
+    cache.insert(key, font.clone());
+    Ok(font)
+}
+/// A primary font with a per-glyph fallback for characters it lacks.
+#[derive(Clone, Copy)]
+struct Fonts<'a> {
+    primary: &'a Font,
+    fallback: &'a Font,
+}
+impl<'a> Fonts<'a> {
+    fn pick(self, c: char) -> &'a Font {
+        if self.primary.lookup_glyph_index(c) == 0 && self.fallback.lookup_glyph_index(c) != 0 {
+            self.fallback
+        } else {
+            self.primary
+        }
+    }
+}
+fn width(f: Fonts, s: &str, size: f32) -> f32 {
+    s.chars().map(|c| f.pick(c).advance(c, size)).sum()
+}
 const ICON_ONLY: u32 = 88;
 const ICON_WITH_LABEL: u32 = 70;
-const LINE_GAP: i32 = 3;
-/// Wrap `title` into at most `max_lines` lines of `max_w` px. Above the
+const LABEL_SIZES: [f32; 7] = [15., 14., 13., 12., 11., 10., 9.];
+/// Wraps `title` into at most `max_lines` lines of `max_w` px. Above the
 /// smallest size, a word that doesn't fit or too many lines is a failure, so
 /// the caller can try a smaller size; at 9 px the text is cut instead.
-fn wrap(f: &Font, title: &str, size: f32, max_w: f32, max_lines: usize) -> Option<Vec<String>> {
+fn wrap(f: Fonts, title: &str, size: f32, max_w: f32, max_lines: usize) -> Option<Vec<String>> {
     let mut lines = vec![String::new()];
     let mut len = 0.;
     for word in title.split_whitespace() {
@@ -128,7 +262,7 @@ fn wrap(f: &Font, title: &str, size: f32, max_w: f32, max_lines: usize) -> Optio
             }
         }
         for c in word.chars() {
-            let advance = f.metrics(c, size).advance_width;
+            let advance = f.pick(c).advance(c, size);
             if len + advance > max_w {
                 lines.push(String::new());
                 len = 0.;
@@ -146,39 +280,33 @@ fn wrap(f: &Font, title: &str, size: f32, max_w: f32, max_lines: usize) -> Optio
     }
     Some(lines)
 }
-fn is_dark(rgb: [u8; 3]) -> bool {
-    let [r, g, b] = rgb.map(f32::from);
-    0.299 * r + 0.587 * g + 0.114 * b < 128.
+/// Draws one horizontally centred line with its baseline at `baseline`.
+fn draw(img: &mut RgbImage, f: Fonts, line: &str, size: f32, baseline: i32, fg: [u8; 3]) {
+    let mut x = (118. - width(f, line, size)) / 2.;
+    for ch in line.chars() {
+        let (m, mask) = f.pick(ch).rasterize(ch, size);
+        for (i, a) in mask.into_iter().enumerate() {
+            let u = (x.round() as i32 + m.xmin + (i % m.width) as i32) as u32;
+            let v = (baseline - m.ymin - m.height as i32 + (i / m.width) as i32) as u32;
+            if let Some(px) = img.get_pixel_mut_checked(u, v) {
+                blend(px, fg, a);
+            }
+        }
+        x += m.advance_width;
+    }
 }
 fn blend(px: &mut Rgb<u8>, color: [u8; 3], a: u8) {
     for (b, c) in px.0.iter_mut().zip(color) {
         *b = ((u16::from(*b) * (255 - u16::from(a)) + u16::from(c) * u16::from(a)) / 255) as u8;
     }
 }
-/// Draw centred lines; `top` is the top of the first line.
-fn draw_lines(img: &mut RgbImage, f: &Font, lines: &[String], size: f32, top: i32, fg: [u8; 3]) {
-    let mut baseline = top + (size * 0.82) as i32;
-    for line in lines {
-        let mut x = (118. - width(f, line, size)) / 2.;
-        for ch in line.chars() {
-            let (m, mask) = f.rasterize(ch, size);
-            for (i, a) in mask.into_iter().enumerate() {
-                let u = (x.round() as i32 + m.xmin + (i % m.width) as i32) as u32;
-                let v = (baseline - m.ymin - m.height as i32 + (i / m.width) as i32) as u32;
-                if let Some(px) = img.get_pixel_mut_checked(u, v) {
-                    blend(px, fg, a);
-                }
-            }
-            x += m.advance_width;
-        }
-        baseline += size as i32 + LINE_GAP;
-    }
+fn is_dark(rgb: [u8; 3]) -> bool {
+    let [r, g, b] = rgb.map(f32::from);
+    0.299 * r + 0.587 * g + 0.114 * b < 128.
 }
-fn block_height(lines: usize, size: f32) -> i32 {
-    (size as i32 + LINE_GAP) * lines as i32 - LINE_GAP
-}
-/// An icon, with the key's title as a label of up to two lines under it.
-fn icon_tile(f: &Font, [bg, fg]: Colors, icon: &RgbaImage, title: &str, b: u32) -> RgbImage {
+/// An image icon in a `b`-px box, with the key's title as a label of up to
+/// two lines under it, sized on its own.
+fn image_tile(f: Fonts, [bg, fg]: Colors, icon: &RgbaImage, title: &str, b: u32) -> RgbImage {
     let mut img = RgbImage::from_pixel(118, 118, Rgb(bg));
     let (lines, size) = if title.is_empty() {
         (vec![], 0.)
@@ -191,10 +319,10 @@ fn icon_tile(f: &Font, [bg, fg]: Colors, icon: &RgbaImage, title: &str, b: u32) 
     let label = if lines.is_empty() {
         0
     } else {
-        6 + block_height(lines.len(), size)
+        6 + (size as i32 + 3) * lines.len() as i32 - 3
     };
-    // Lay out against the full square box, not the icon's own height, so a
-    // wide icon is centred in its slot and its label lines up with the
+    // Lay out against the full square box, not the image's own height, so a
+    // wide image is centred in its slot and its label lines up with the
     // labels on square-icon keys.
     let top = (118 - (b as i32 + label)) / 2;
     let x0 = (118 - icon.width() as i32) / 2;
@@ -206,8 +334,31 @@ fn icon_tile(f: &Font, [bg, fg]: Colors, icon: &RgbaImage, title: &str, b: u32) 
             blend(px, [r, g, bl], a);
         }
     }
-    draw_lines(&mut img, f, &lines, size, top + b as i32 + 6, fg);
+    let mut baseline = top + b as i32 + 6 + (size * 0.82) as i32;
+    for line in lines {
+        draw(&mut img, f, &line, size, baseline, fg);
+        baseline += size as i32 + 3;
+    }
     img
+}
+/// Picks an icon size that fits the tile width and returns it with the glyph
+/// extents above (`top`) and below (`bottom`, negative) the baseline.
+fn icon_layout(f: Fonts, icon: &str, mut size: f32) -> (f32, i32, i32) {
+    while size > 9. && width(f, icon, size) > 106. {
+        size -= 2.;
+    }
+    let (top, bottom) = icon
+        .chars()
+        .map(|c| f.pick(c).metrics(c, size))
+        .filter(|m| m.height > 0)
+        .fold((i32::MIN, i32::MAX), |(t, b), m| {
+            (t.max(m.ymin + m.height as i32), b.min(m.ymin))
+        });
+    if top < bottom {
+        (size, (size * 0.82) as i32, 0)
+    } else {
+        (size, top, bottom)
+    }
 }
 /// Background and text colors.
 type Colors = [[u8; 3]; 2];
@@ -219,7 +370,19 @@ pub fn tiles(profile: &Profile, page: usize) -> Result<Vec<Vec<u8>>> {
 /// Like `tiles`, with the keys in the `held` bit mask (bit i = GRID_i)
 /// highlighted as held `toggle:` keys.
 pub fn tiles_held(profile: &Profile, page: usize, held: u16) -> Result<Vec<Vec<u8>>> {
-    let f = font()?;
+    let title_font = load_font(profile.title_font.as_deref())?;
+    let icon_font = match &profile.icon_font {
+        Some(p) => load_font(Some(p))?,
+        None => title_font.clone(),
+    };
+    let text = Fonts {
+        primary: &title_font,
+        fallback: &icon_font,
+    };
+    let icons = Fonts {
+        primary: &icon_font,
+        fallback: &title_font,
+    };
     let keys: Vec<_> = (0..9)
         .map(|i| {
             let colors = if held & (1 << i) != 0 {
@@ -228,50 +391,78 @@ pub fn tiles_held(profile: &Profile, page: usize, held: u16) -> Result<Vec<Vec<u
                 [profile.bg_color, profile.fg_color]
             };
             let dark = is_dark(colors[0]);
-            let b = profile.page(page).get(&format!("GRID_{i}"));
-            let title = b.map_or("", |b| b.title.trim());
-            let box_size = if title.is_empty() {
+            let (title, icon) = profile
+                .page(page)
+                .get(&format!("GRID_{i}"))
+                .map_or(("", ""), |b| (b.title.as_str(), b.icon.trim()));
+            let b = if title.trim().is_empty() {
                 ICON_ONLY
             } else {
                 ICON_WITH_LABEL
             };
-            // A missing or broken icon falls back to a text key.
-            let icon = b
-                .filter(|b| !b.icon.trim().is_empty())
-                .and_then(|b| icons::load(&b.icon, box_size, dark))
-                .map(|img| (img, box_size));
-            (title, icon, colors)
+            let kind = icons::kind(icon);
+            let image = (kind != icons::Kind::Glyphs)
+                .then(|| icons::load(icon, b, dark))
+                .flatten()
+                .map(|img| (img, b));
+            // A missing image file falls back to a text key; an icon name
+            // no theme has is drawn as glyphs.
+            let glyphs = if kind == icons::Kind::Path || image.is_some() {
+                ""
+            } else {
+                icon
+            };
+            (title, glyphs, image, colors)
         })
         .collect();
-    // Text keys share one font size, so the page looks even; icon keys size
+    // Text keys share one font size, so the page looks even; image keys size
     // their labels on their own.
-    let (size, layouts) = TEXT_SIZES
+    let (size, layouts) = [20., 18., 16., 14., 12., 11., 10., 9.]
         .into_iter()
         .find_map(|s| {
             keys.iter()
-                .map(|(t, icon, _)| {
-                    if icon.is_some() {
-                        Some(vec![])
-                    } else {
-                        wrap(f, t, s, 106., 3)
-                    }
+                .map(|(t, _, image, _)| match image {
+                    Some(_) => Some(vec![]),
+                    None => wrap(text, t, s, 106., 3),
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(|l| (s, l))
         })
         .context("layout failed")?;
-    keys.into_iter()
-        .zip(layouts)
-        .map(|((title, icon, colors), lines)| {
-            let img = match icon {
-                Some((icon, b)) => icon_tile(f, colors, &icon, title, b),
-                None => {
-                    let mut img = RgbImage::from_pixel(118, 118, Rgb(colors[0]));
-                    let top = (118 - block_height(lines.len(), size)) / 2;
-                    draw_lines(&mut img, f, &lines, size, top, colors[1]);
-                    img
-                }
+    layouts
+        .into_iter()
+        .zip(&keys)
+        .map(|(mut lines, (title, icon, image, colors))| {
+            if let Some((image, b)) = image {
+                return Ok(logilinux::encode(&image_tile(
+                    text,
+                    *colors,
+                    image,
+                    title.trim(),
+                    *b,
+                ))?);
+            }
+            let [bg, fg] = *colors;
+            let mut img = RgbImage::from_pixel(118, 118, Rgb(bg));
+            let mut baseline = if icon.is_empty() {
+                (118 - (size as i32 + 3) * lines.len() as i32 + 3) / 2 + (size * 0.82) as i32
+            } else {
+                lines.retain(|l| !l.is_empty());
+                let start = if lines.is_empty() { 64. } else { 40. };
+                let (isize, top, bottom) = icon_layout(icons, icon, start);
+                let title_h = if lines.is_empty() {
+                    0
+                } else {
+                    6 + (size as i32 + 3) * lines.len() as i32 - 3
+                };
+                let y = (118 - (top - bottom) - title_h) / 2;
+                draw(&mut img, icons, icon, isize, y + top, fg);
+                y + (top - bottom) + 6 + (size * 0.82) as i32
             };
+            for line in lines {
+                draw(&mut img, text, &line, size, baseline, fg);
+                baseline += size as i32 + 3;
+            }
             Ok(logilinux::encode(&img)?)
         })
         .collect()
@@ -300,7 +491,11 @@ mod tests {
     }
     #[test]
     fn whole_words() -> Result<()> {
-        let f = font()?;
+        let f = load_font(None)?;
+        let f = Fonts {
+            primary: &f,
+            fallback: &f,
+        };
         assert!(wrap(f, "Fullscreen", 20., 106., 3).is_none());
         assert_eq!(
             wrap(f, "Fullscreen", 12., 106., 3),
@@ -310,7 +505,25 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn icons_and_fallback() -> Result<()> {
+    fn icons() -> Result<()> {
+        let mut p = Profile::default();
+        p.keys.entry("GRID_0".into()).or_default().title = "Save".into();
+        let plain = tiles(&p, 0)?;
+        p.keys.entry("GRID_0".into()).or_default().icon = "★".into();
+        p.keys.entry("GRID_1".into()).or_default().icon = "★".into();
+        let with_icon = tiles(&p, 0)?;
+        assert_ne!(plain[0], with_icon[0]);
+        assert_ne!(plain[1], with_icon[1]);
+        assert_ne!(with_icon[0], with_icon[1]);
+        assert_eq!(plain[2], with_icon[2]);
+        let img = image::load_from_memory(&with_icon[1])?;
+        assert_eq!((img.width(), img.height()), (118, 118));
+        p.keys.entry("GRID_1".into()).or_default().icon = "★".repeat(64 / 3);
+        tiles(&p, 0)?;
+        Ok(())
+    }
+    #[test]
+    fn image_icons_and_fallback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let svg = dir.path().join("dot.svg");
         std::fs::write(
@@ -331,8 +544,10 @@ mod tests {
             dir.path().join("missing.png").display().to_string(),
         );
         set("GRID_3", "Play", String::new());
+        set("GRID_4", "Play", "no-such-icon-name".into());
         let t = tiles(&p, 0)?;
-        assert_eq!(t[2], t[3], "a missing icon falls back to the text key");
+        assert_eq!(t[2], t[3], "a missing image falls back to the text key");
+        assert_ne!(t[4], t[3], "an unknown icon name is drawn as glyphs");
         assert_ne!(t[1], t[3]);
         let green = |tile: &[u8]| -> Result<usize> {
             let img = image::load_from_memory(tile)?.to_rgb8();
@@ -344,6 +559,51 @@ mod tests {
             alone > 5000 && labelled > 3000 && alone > labelled,
             "{alone} {labelled}"
         );
+        Ok(())
+    }
+    #[test]
+    fn font_loading_and_fallback() -> Result<()> {
+        let default = default_font_path()?;
+        let a = load_font(Some(&default.to_string_lossy()))?;
+        let b = load_font(Some(&default.to_string_lossy()))?;
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(load_font(Some("relative.ttf")).is_err());
+        assert!(load_font(Some("No Such Font Bold")).is_err());
+        let fonts = system_fonts();
+        assert!(fonts.windows(2).all(|w| w[0].name != w[1].name));
+        if fonts.iter().any(|f| f.name == "DejaVu Sans Bold") {
+            let named = load_font(Some("DejaVu Sans Bold"))?;
+            assert!(named.lookup_glyph_index('A') != 0);
+            assert!(fonts.iter().any(|f| f.name == "DejaVu Sans Regular"));
+        }
+        assert!(load_font(Some("/nonexistent/font.ttf")).is_err());
+        assert!(load_font(Some("/")).is_err());
+        let f = load_font(None)?;
+        // U+E62B is a Nerd Font private-use glyph absent from DejaVu.
+        assert_eq!(f.lookup_glyph_index('\u{e62b}'), 0);
+        let fonts = Fonts {
+            primary: &f,
+            fallback: &f,
+        };
+        assert!(std::ptr::eq(fonts.pick('\u{e62b}'), &*f));
+        let nerd = "/usr/lib64/kitty/fonts/SymbolsNerdFont-Regular.ttf";
+        if std::path::Path::new(nerd).is_file() {
+            let n = load_font(Some(nerd))?;
+            let text = Fonts {
+                primary: &f,
+                fallback: &n,
+            };
+            assert!(std::ptr::eq(text.pick('\u{e62b}'), &*n));
+            assert!(std::ptr::eq(text.pick('A'), &*f));
+        }
+        let mut p = Profile {
+            title_font: Some(default.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        p.keys.entry("GRID_0".into()).or_default().title = "Full Screen".into();
+        let explicit = tiles(&p, 0)?;
+        p.title_font = None;
+        assert_eq!(explicit, tiles(&p, 0)?);
         Ok(())
     }
     #[test]

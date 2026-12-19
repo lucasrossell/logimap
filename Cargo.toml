@@ -3,7 +3,7 @@ members=["logilinux"]
 resolver="2"
 [package]
 name="logimap"
-version="0.3.0"
+version="0.3.2"
 edition="2024"
 [features]
 default=["gui"]
@@ -24,6 +24,8 @@ evdev="0.13"
 zbus="5"
 tempfile="3"
 swash="0.2"
+# Already locked through GPUI's SVG renderer. Lists installed fonts for the font selectors.
+fontdb="0.23"
 image={version="0.25",default-features=false,features=["jpeg","png","gif","webp"]}
 # SVG key icons; no text or embedded bitmaps, which icons don't need.
 resvg={version="0.45",default-features=false}
